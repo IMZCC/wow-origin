@@ -25,7 +25,10 @@ describe('upstream sync workflow', () => {
       path.join(process.cwd(), '.github', 'workflows', 'rewrite.yml'),
       'utf8'
     )
-    expect(mainWorkflow).toContain("if: github.repository == 'Anomi-oo/wow-origin'")
+    expect(mainWorkflow).toContain('packages: write')
+    expect(mainWorkflow).toContain('registry: ghcr.io')
+    expect(mainWorkflow).toContain('images: ghcr.io/${{ github.repository }}')
+    expect(mainWorkflow).toContain('platforms: linux/amd64,linux/arm64')
     expect(rewriteWorkflow).toContain("if: github.repository == 'Anomi-oo/wow-origin'")
   })
 })
