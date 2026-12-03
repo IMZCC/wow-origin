@@ -3,7 +3,10 @@ const os = require('node:os')
 const path = require('node:path')
 const {
   LxSourceManager,
+  LxSourceRateLimiter,
   LxSourceRuntime,
+  DEFAULT_LX_MAX_REQUESTS_PER_WINDOW,
+  DEFAULT_LX_RATE_WINDOW_MS,
   getLxSourceCachePath,
   getLxQualityCandidates,
   loadLxSourceConfigs,
@@ -481,6 +484,167 @@ describe('LX resource', () => {
       await expect(manager.resolveTrackUrl('qq', 'track-3', 'higher')).resolves.toEqual(
         expect.objectContaining({ url: 'https://audio.test/new/track-3' })
       )
+    } finally {
+      await manager.stop()
+    }
+  })
+
+  test('Worker 提供与 lx-music-desktop 对齐的桌面渲染环境、冻结 lx 对象和干净调用栈', async () => {
+    const responseBody = encodeURIComponent(JSON.stringify({ ok: true }))
+    const script = `/**
+ * @name 环境检测源
+ * @version 1.0.0
+ */
+const initStack = String(new Error().stack || '')
+const { EVENT_NAMES, on, send, utils, request } = globalThis.lx
+on(EVENT_NAMES.request, async () => {
+  const handlerStack = String(new Error().stack || '')
+  const timerId = setTimeout(() => {}, 1000)
+  clearTimeout(timerId)
+  const timerStack = await new Promise((resolve) => {
+    setTimeout(() => resolve(String(new Error().stack || '')), 5)
+  })
+  const reqCheck = await new Promise((resolve, reject) => {
+    request('data:application/json,${responseBody}', (err, resp, body) => {
+      if (err) return reject(err)
+      resolve({
+        stack: String(new Error().stack || ''),
+        sameBody: resp.body === body,
+        rawIsU8: resp.raw instanceof Uint8Array,
+        ok: body && body.ok === true
+      })
+    })
+  })
+
+  const forbiddenNodeGlobals = ['process', 'require', 'Deno', 'Bun', '__dirname', '__filename', 'Buffer', 'module', 'exports']
+  const leakedGlobals = forbiddenNodeGlobals.filter((name) => typeof globalThis[name] !== 'undefined')
+  const hasDesktopDom = typeof window === 'object' && window === globalThis
+    && typeof document === 'object' && document !== null
+    && typeof navigator === 'object' && navigator !== null
+    && typeof navigator.userAgent === 'string' && navigator.userAgent.length > 0
+  const nativeIntact = /\\[native code\\]/.test(String(Date.now))
+    && /\\[native code\\]/.test(String(JSON.stringify))
+    && /\\[native code\\]/.test(String(Object.prototype.toString))
+    && /\\[native code\\]/.test(String(request))
+  const lxDesc = Object.getOwnPropertyDescriptor(globalThis, 'lx')
+  const lxFrozen = Object.isFrozen(globalThis.lx)
+    && Object.isFrozen(globalThis.lx.utils)
+    && Object.isFrozen(globalThis.lx.currentScriptInfo)
+    && lxDesc.writable === false && lxDesc.configurable === false
+
+  const rand = utils.crypto.randomBytes(16)
+  const key = utils.buffer.from('0123456789abcdef', 'utf8')
+  const encrypted = utils.crypto.aesEncrypt(utils.buffer.from('hello', 'utf8'), 'aes-128-ecb', key, '')
+  const deflated = await utils.zlib.deflate(utils.buffer.from('hello-lx', 'utf8'))
+  const inflated = await utils.zlib.inflate(deflated)
+  const utilsOk = rand instanceof Uint8Array
+    && key instanceof Uint8Array
+    && encrypted instanceof Uint8Array
+    && deflated instanceof Uint8Array
+    && inflated instanceof Uint8Array
+    && utils.buffer.bufToString(inflated, 'utf8') === 'hello-lx'
+
+  const stacks = [initStack, handlerStack, timerStack, reqCheck.stack]
+  const forbiddenStackPattern = /node:vm|node:internal\\/|\\/node_modules\\//
+  const dirtyStacks = stacks.filter((s) => forbiddenStackPattern.test(s))
+
+  if (leakedGlobals.length || !hasDesktopDom || !nativeIntact || !lxFrozen || !utilsOk || !reqCheck.sameBody || !reqCheck.rawIsU8 || !reqCheck.ok || typeof timerId !== 'number' || dirtyStacks.length) {
+    throw new Error(JSON.stringify({
+      leakedGlobals,
+      hasDesktopDom,
+      nativeIntact,
+      lxFrozen,
+      utilsOk,
+      reqCheck,
+      timerIdType: typeof timerId,
+      dirtyStacks
+    }))
+  }
+  return 'https://audio.test/desktop-aligned.flac'
+})
+send(EVENT_NAMES.inited, {
+  sources: {
+    tx: {
+      name: 'QQ',
+      type: 'music',
+      actions: ['musicUrl'],
+      qualitys: ['320k', 'flac']
+    }
+  }
+})
+`
+    const runtime = new LxSourceRuntime({ script, sourceInfo: parseLxScriptInfo(script) })
+    try {
+      await runtime.initialize()
+      await expect(runtime.invoke({
+        source: 'tx',
+        quality: 'flac',
+        musicInfo: { songmid: 'track-desktop-env' },
+        timeoutMs: 3000
+      })).resolves.toBe('https://audio.test/desktop-aligned.flac')
+    } finally {
+      await runtime.terminate()
+    }
+  })
+
+  test('单音源默认限频为每秒 3 次，超频按 FIFO 排队放行且不在同音质重复尝试', async () => {
+    expect(DEFAULT_LX_MAX_REQUESTS_PER_WINDOW).toBe(3)
+    expect(DEFAULT_LX_RATE_WINDOW_MS).toBe(1000)
+
+    const limiter = new LxSourceRateLimiter({ maxRequests: 3, windowMs: 150, maxQueueSize: 10, maxWaitMs: 2000 })
+    const dispatchTimes = []
+    const order = []
+    try {
+      await Promise.all([1, 2, 3, 4, 5].map(async (idx) => {
+        await limiter.acquire()
+        dispatchTimes.push(performance.now())
+        order.push(idx)
+      }))
+      expect(order).toEqual([1, 2, 3, 4, 5])
+      // 任意 150ms 滑动窗口内最多放行 3 次（第 4 次距第 1 次 >= 145ms，允许定时器 5ms 抖动）
+      expect(dispatchTimes[3] - dispatchTimes[0]).toBeGreaterThanOrEqual(140)
+      expect(dispatchTimes[4] - dispatchTimes[1]).toBeGreaterThanOrEqual(140)
+    } finally {
+      limiter.dispose()
+    }
+  })
+
+  test('单音源队列已满时立即丢弃拥塞源并回退到备用源', async () => {
+    const busyUrl = 'https://source.test/busy.js'
+    const backupUrl = 'https://source.test/backup.js'
+    const cacheDirectory = path.join(temporaryDirectory, 'lx-rate-drop')
+    await fs.mkdir(cacheDirectory, { recursive: true })
+    await fs.writeFile(
+      getLxSourceCachePath(cacheDirectory, md5(busyUrl)),
+      createSourceScript('拥塞源', `'https://audio.test/busy/' + info.musicInfo.songmid`)
+    )
+    await fs.writeFile(
+      getLxSourceCachePath(cacheDirectory, md5(backupUrl)),
+      createSourceScript('备用源', `'https://audio.test/backup/' + info.musicInfo.songmid`)
+    )
+    const manager = new LxSourceManager({
+      configs: [
+        { url: busyUrl, hash: md5(busyUrl), order: 0 },
+        { url: backupUrl, hash: md5(backupUrl), order: 1 }
+      ],
+      cacheDirectory,
+      downloadSource: jest.fn(),
+      rateLimit: { maxRequests: 3, windowMs: 1000, maxQueueSize: 0, maxWaitMs: 1000 }
+    })
+
+    try {
+      manager.start()
+      await manager.waitForInitialLoad()
+      const results = await Promise.all([1, 2, 3, 4].map((n) => (
+        manager.resolveTrackUrl('qq', `track-${n}`, 'exhigh')
+      )))
+      expect(results.slice(0, 3).map((r) => r.url)).toEqual([
+        'https://audio.test/busy/track-1',
+        'https://audio.test/busy/track-2',
+        'https://audio.test/busy/track-3'
+      ])
+      // 第 4 个请求超出单源 3 次/秒且不排队（maxQueueSize=0），被丢弃后直接回退备用源
+      expect(results[3].url).toBe('https://audio.test/backup/track-4')
     } finally {
       await manager.stop()
     }

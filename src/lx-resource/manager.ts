@@ -17,6 +17,11 @@ import {
 import { LxSourceRuntime } from './runtime';
 import { getExactLxQuality } from './quality';
 import { diagnosticError, logLxResolution } from './diagnostics';
+import {
+  LxRateLimitError,
+  LxSourceRateLimiter,
+  type LxRateLimitOptions
+} from './rateLimiter';
 import type {
   LxLogLevel,
   LxSourceCapabilities,
@@ -31,6 +36,7 @@ const DOWNLOAD_TIMEOUT_MS = 15_000;
 const INITIALIZATION_TIMEOUT_MS = 10_000;
 const SOURCE_REQUEST_TIMEOUT_MS = 5_000;
 const SOURCE_CHAIN_TIMEOUT_MS = 15_000;
+const MIN_INVOKE_BUDGET_MS = 500;
 
 type RegisteredSource = {
   config: LxSourceConfig;
@@ -45,6 +51,7 @@ type ManagerOptions = {
   workDir?: string;
   cacheDirectory?: string;
   downloadSource?: (url: string) => Promise<string>;
+  rateLimit?: LxRateLimitOptions;
 };
 
 function contentDigest(content: string): string {
@@ -71,7 +78,9 @@ export class LxSourceManager implements LxTrackUrlResolver, LxSourceLifecycle {
   private configs: LxSourceConfig[];
   private readonly cacheDirectory: string;
   private readonly downloadSourceImpl: (url: string) => Promise<string>;
+  private readonly rateLimitOptions: LxRateLimitOptions;
   private readonly sources = new Map<string, RegisteredSource>();
+  private readonly limiters = new Map<string, LxSourceRateLimiter>();
   private readonly operations = new Map<string, Promise<void>>();
   private initialLoad?: Promise<void>;
   private stopped = false;
@@ -82,6 +91,7 @@ export class LxSourceManager implements LxTrackUrlResolver, LxSourceLifecycle {
     this.cacheDirectory = options.cacheDirectory
       ?? getLxSourceCacheDirectory(options.workDir);
     this.downloadSourceImpl = options.downloadSource ?? ((url) => this.downloadSource(url));
+    this.rateLimitOptions = options.rateLimit ?? {};
   }
 
   start(): void {
@@ -114,6 +124,7 @@ export class LxSourceManager implements LxTrackUrlResolver, LxSourceLifecycle {
     for (const [hash, source] of this.sources.entries()) {
       if (desired.has(hash)) continue;
       this.sources.delete(hash);
+      this.disposeLimiter(hash);
       void source.runtime.drainAndTerminate();
     }
 
@@ -158,10 +169,13 @@ export class LxSourceManager implements LxTrackUrlResolver, LxSourceLifecycle {
         const startedAt = Date.now();
         let upstream: Record<string, unknown>[] = [];
         try {
+          await this.getLimiter(config.hash).acquire(candidateRemaining - MIN_INVOKE_BUDGET_MS);
+          const invokeRemaining = deadline - Date.now();
+          if (invokeRemaining <= 0) break;
           const result = await source.runtime.invoke({
             source: lxPlatform,
             quality: lxQuality,
-            timeoutMs: Math.min(SOURCE_REQUEST_TIMEOUT_MS, candidateRemaining),
+            timeoutMs: Math.min(SOURCE_REQUEST_TIMEOUT_MS, invokeRemaining),
             musicInfo: {
               id,
               songmid: id,
@@ -178,6 +192,7 @@ export class LxSourceManager implements LxTrackUrlResolver, LxSourceLifecycle {
           const diagnostics = diagnosticError(error);
           if (upstream.length) diagnostics.upstream = upstream;
           logLxResolution('error', '获取音频失败', { ...attempt, durationMs: Date.now() - startedAt, error: diagnostics });
+          if (error instanceof LxRateLimitError) break;
         }
       }
     }
@@ -194,6 +209,8 @@ export class LxSourceManager implements LxTrackUrlResolver, LxSourceLifecycle {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    for (const limiter of this.limiters.values()) limiter.dispose();
+    this.limiters.clear();
     await Promise.allSettled([...this.operations.values()]);
     const runtimes = [...this.sources.values()].map((source) => source.runtime);
     this.sources.clear();
@@ -342,6 +359,22 @@ export class LxSourceManager implements LxTrackUrlResolver, LxSourceLifecycle {
       if (this.operations.get(config.hash) === next) this.operations.delete(config.hash);
     });
     return next;
+  }
+
+  private getLimiter(hash: string): LxSourceRateLimiter {
+    let limiter = this.limiters.get(hash);
+    if (!limiter) {
+      limiter = new LxSourceRateLimiter(this.rateLimitOptions);
+      this.limiters.set(hash, limiter);
+    }
+    return limiter;
+  }
+
+  private disposeLimiter(hash: string): void {
+    const limiter = this.limiters.get(hash);
+    if (!limiter) return;
+    this.limiters.delete(hash);
+    limiter.dispose();
   }
 
   private log(level: LxLogLevel, name: string, hash: string, message: string): void {

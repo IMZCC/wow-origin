@@ -3,6 +3,7 @@ import { LxSourceManager } from './manager';
 
 export * from './config';
 export * from './manager';
+export * from './rateLimiter';
 export * from './runtime';
 export * from './scheduler';
 export * from './types';
